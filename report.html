@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIT 15.561 HW4 | Reading Handwritten Digits</title>
+<style>
+:root{color-scheme:light;--ink:#192622;--muted:#50615a;--paper:#f5f3e9;--green:#005740;--line:#cdd3c8;--white:#fffef8}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,sans-serif}main,header{max-width:1080px;margin:auto;padding:0 28px}header{padding-top:44px}nav{display:flex;flex-wrap:wrap;gap:20px;border-bottom:1px solid var(--line);padding-bottom:14px}a{color:var(--green);text-underline-offset:4px}section{margin:64px 0;scroll-margin-top:24px}h1,h2,h3,p{margin-top:0}h1,h2{font-family:Georgia,serif;font-weight:normal;line-height:1.06}h1{font-size:clamp(3rem,8vw,6.5rem);letter-spacing:-.055em;margin-bottom:20px;max-width:900px}h2{font-size:clamp(2rem,5vw,3.2rem);letter-spacing:-.035em;margin-bottom:22px}h3{margin-bottom:8px}.intro{max-width:660px;font-size:1.15rem}.eyebrow{font-size:.8rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--green)}.cards,.examples{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.card,figure{border:1px solid var(--line);background:var(--white);padding:18px;margin:0}.number{display:block;font:clamp(1.7rem,5vw,3.1rem)/1.2 Georgia,serif;color:var(--green)}.columns{display:grid;grid-template-columns:1fr 1fr;gap:26px}.columns p,.note{color:var(--muted)}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums}caption{text-align:left;color:var(--muted);padding:0 0 10px}th,td{padding:10px 12px;border-bottom:1px solid var(--line)}th{font-weight:650}details{margin-top:24px}summary{cursor:pointer;color:var(--green);font-weight:650}#matrix{text-align:center;width:auto;margin-top:16px}#matrix th,#matrix td{padding:5px 8px}#matrix td[data-diag="true"]{background:#d8ebdf;font-weight:bold}#matrix td[data-error="true"]{background:#f8e5ce}.pixel-grid{width:104px;aspect-ratio:1;display:grid;grid-template-columns:repeat(8,1fr);background:#182520;margin-bottom:12px}.pixel-grid span{display:block}figcaption{font-size:.92rem}footer{border-top:1px solid var(--line);padding:20px 0 36px;color:var(--muted);font-size:.92rem}
+@media(max-width:620px){main,header{padding-left:16px;padding-right:16px}.columns{grid-template-columns:1fr;gap:0}.cards,.examples{grid-template-columns:repeat(2,minmax(0,1fr))}.card,figure{padding:12px}section{margin:44px 0}}@media(max-width:360px){.cards,.examples{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><nav aria-label="Page sections"><a href="#approach">Approach</a><a href="#evaluation">Evaluation</a><a href="#examples">Examples</a><a href="#limits">Limitations</a></nav></header>
+<main>
+<section aria-labelledby="title">
+<p class="eyebrow">MIT 15.561 HW4</p>
+<h1 id="title">Reading handwritten digits</h1>
+<p class="intro">Could a classifier help a stockroom clerk transcribe isolated digits from paper inventory forms? The task is to turn one cropped handwritten digit into a digit label for entry into a spreadsheet. A fixed template matcher can perform this task without AI. A trained classifier can learn variations in stroke shape and placement from labeled examples.</p>
+<div class="cards">[[CARDS]]</div>
+</section>
+<section id="approach">
+<h2>Data and approach</h2>
+<div class="columns">
+<div><h3>Inputs and outputs</h3><p>Each input is one pre-cropped digit represented as an 8 × 8 grid. Each integer between 0 and 16 counts marked pixels in a 4 × 4 block of the original bitmap. The output is one label, from 0 through 9. Ground-truth digit labels are supplied with the data.</p><p>The 1,797 samples come from the <a href="https://scikit-learn.org/stable/modules/generated/sklearn.datasets.load_digits.html">scikit-learn Digits copy</a> of the <a href="https://doi.org/10.24432/C50P49">UCI Optical Recognition of Handwritten Digits</a> test subset. This project divides that subset into development and held-out rows. The 64 counts are divided by 16 for both trained models to put inputs on a fixed 0–1 scale.</p></div>
+<div><h3>Model choice</h3><p>A radial-basis-function support vector machine (RBF SVM) learns nonlinear boundaries between digit classes from labeled examples. Pixel combinations capture shapes and stroke arrangements that vary across writers. The dataset is small, and differences between digits can depend on combinations of pixels. The SVM uses C = 10 and scikit-learn’s scale setting for gamma, calculated on development data. Multinomial logistic regression (C = 1) was evaluated as a simpler alternative. For each class, logistic regression computes a weighted sum of the pixels plus an intercept. The SVM compares an input with multiple support vectors. The simpler model uses linear boundaries in pixel space.</p><h3>Non-AI baseline</h3><p>A deterministic matcher crops the ink, pools it into a 5 × 3 grid and chooses the nearest of ten hand-designed glyphs by squared error. It needs no labeled training data. The matcher provides a low-setup baseline for isolated digits. Its single fixed shape per digit limits how well it represents handwriting variants. The comparison covers this specific rule-based alternative.</p></div>
+</div>
+</section>
+<section id="evaluation">
+<h2>Held-out evaluation</h2>
+<p>[[SPLIT]]</p>
+<p>Accuracy measures the share of digits transcribed correctly, with each image counted once. Macro F1 averages the ten per-digit F1 scores so a weak result for a particular digit still affects the overall metric. Each F1 score is the harmonic mean of precision and recall.</p>
+<div class="table-wrap"><table><caption>All three methods use the same held-out images.</caption><thead><tr><th scope="col">Method</th><th scope="col">Correct</th><th scope="col">Accuracy</th><th scope="col">Macro F1</th></tr></thead><tbody>[[SCORES]]</tbody></table></div>
+<p style="margin-top:18px">[[COMPARISON]]</p>
+<details><summary>Show the SVM confusion matrix</summary><div class="table-wrap"><table id="matrix"><caption>Rows are actual digits. Columns are predicted digits.</caption>[[MATRIX]]</table></div></details>
+</section>
+<section id="examples">
+<h2>What the model gets wrong</h2>
+<p>[[ERROR_TEXT]]</p>
+<div class="examples">[[EXAMPLES]]</div>
+</section>
+<section id="limits">
+<h2>Limitations and input checks</h2>
+<div class="columns">
+<p>The split is at the image level, so a writer could appear on both sides. Accuracy on entirely new writers, other forms, and full images with multiple digits remains unknown. This benchmark also assumes that the digit has already been located and converted to the expected grid.</p>
+<p>The code rejects missing or unreadable CSVs, invalid dimensions, blank images, and nonfinite, fractional, or out-of-range counts. Evaluation also checks labels. To try an unlabeled CSV with 64 counts per row, run <code>python evaluate.py --predict pixels.csv</code>. A correctly formatted image of a letter can still receive a digit prediction. The model assumes a digit is present.</p>
+</div>
+</section>
+<footer>Dataset by Alpaydin and Kaynak, UCI Machine Learning Repository (1998). Pixel counts and labels were repackaged as CSV. <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</footer>
+</main>
+</body>
+</html>
