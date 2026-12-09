@@ -177,3 +177,4 @@ Per grid (MAPE %, 2026 test period; Diebold–Mariano test against each grid's b
 
 Code: MIT (see `LICENSE`). EIA-930 data is public-domain U.S. government data. Weather data © Open-Meteo,
 CC BY 4.0.
+
