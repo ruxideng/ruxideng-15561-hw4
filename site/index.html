@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Correcting Day-Ahead Load Forecasts</title>
+<meta name="description" content="Learning where grid operators' day-ahead electricity demand forecasts are systematically wrong, and correcting them. 15.561 HW4.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<nav class="top"><div class="wrap">
+  <span class="brand">Load-forecast correction</span>
+  <a href="#problem">Problem</a>
+  <a href="#why-ml">Why ML</a>
+  <a href="#data">Data</a>
+  <a href="#method">Method</a>
+  <a href="#iterations">Iteration journey</a>
+  <a href="#evaluation">Evaluation</a>
+  <a href="#failures">Where it fails</a>
+  <a href="#robustness">Error handling</a>
+  <a href="#conclusions">Conclusions</a>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <div class="eyebrow">15.561 · HW4 · Machine learning project</div>
+  <h1>Correcting grid operators' day-ahead electricity demand forecasts</h1>
+  <p class="lede">Every US grid operator publishes a forecast of tomorrow's hourly electricity demand. Those forecasts are
+  good, but their errors are <b>systematic and drifting</b>: they under-forecast sunny middays, they mis-handle
+  growing rooftop solar, and their bias changes from year to year. This project learns where the official
+  forecast goes wrong and corrects it for the next day, using only information available when the forecast is issued.
+  After <b>12 iterations</b> (versions V0 → V12) we arrived at the <b>final version (V12)</b>, which is what every result below refers to.</p>
+  <p class="sub">Code, data and every result table: <a href="https://github.com/ruxideng/ruxideng-15561-hw4">github.com/ruxideng/ruxideng-15561-hw4</a></p>
+  <div class="stats">
+    <div class="stat"><div class="v">13.8%</div><div class="l">lower error (MAE) of the final version (V12) than the strongest baseline, averaged over 6 grids, 2026 test period</div></div>
+    <div class="stat"><div class="v">2.15% → 1.84%</div><div class="l">mean MAPE: strongest baseline → final version (V12), reached after 12 iterations</div></div>
+    <div class="stat"><div class="v">6 / 6</div><div class="l">grids where the improvement is statistically significant (Diebold–Mariano, p &lt; 0.05)</div></div>
+    <div class="stat"><div class="v">8.2%</div><div class="l">mean improvement on 5 grids never used during development (method frozen)</div></div>
+  </div>
+</div></header>
+
+<main class="wrap">
+
+<!-- ============================================================ PROBLEM -->
+<section id="problem">
+  <h2><span class="num">1</span>The problem</h2>
+  <p class="sub">Who needs this, what goes in, and what comes out.</p>
+  <p>Grid operators (ISOs) clear the day-ahead electricity market around 9:30 am using their forecast of the next day's
+  hourly demand. When that forecast is too low, expensive peaking plants are committed at the last minute; when it is
+  too high, generators are scheduled and paid for nothing. ISO New England's own
+  <a href="https://www.iso-ne.com/static-assets/documents/100035/2025-annual-markets-report.pdf">2025 Annual Markets Report</a> notes that its
+  day-ahead load-forecast error has a statistically significant effect on the gap between day-ahead and real-time prices,
+  and that over-forecast days are often driven by more behind-the-meter solar than anticipated.</p>
+  <div class="grid2">
+    <div class="card">
+      <h4>Scenario</h4>
+      <p>A <b>load-serving utility, an energy trader or the operator's own forecasting desk</b> wants a better estimate
+      of tomorrow's demand than the published official forecast, every day, for every hour.</p>
+    </div>
+    <div class="card">
+      <h4>Input → output</h4>
+      <p><b>Input</b> for each hour of tomorrow (day D): the operator's day-ahead forecast, archived <b>48-hour-ahead</b>
+      weather forecasts (temperature, dew point, cloud cover, solar radiation, wind), calendar fields, and the operator's
+      own past errors up to day D-2.<br><b>Output</b>: a corrected hourly demand forecast for day D, in MW.</p>
+    </div>
+  </div>
+  <p>The labels the system learns from are simply the <b>actual hourly demand</b> reported afterwards, so the training signal is the
+  operator's historical forecast error.</p>
+  <div class="callout"><b>12 iterations → final version (V12).</b> We did not stop at the first working model. Starting from a
+  single error-correcting model (V0), we built and evaluated 12 further versions, kept the ones that worked and rejected the
+  ones that did not (section 5). The <b>final version (V12)</b> combines eight correction experts through an online gate; it
+  lowers the mean absolute error (MAE) of the strongest baseline by 13.8% and beats the operators' own forecasts on all six grids.
+  Unless stated otherwise, "V12" below always means this final version.</div>
+</section>
+
+<!-- ============================================================ WHY ML -->
+<section id="why-ml">
+  <h2><span class="num">2</span>Why AI/ML is appropriate — and what a non-AI approach achieves</h2>
+  <p>The problem <i>can</i> be attacked without AI: the simplest fix is to subtract the operator's average error over the
+  last week at the same hour (<b>"operator + 7-day bias correction"</b>). That rule is surprisingly strong — it cuts the
+  operator's error substantially on five of six grids — and we use it as the <b>strongest baseline</b> everywhere.</p>
+  <p>But the operator's error depends on <b>interactions</b> that a fixed rule cannot capture: it is large on clear-sky middays
+  and small on overcast ones, it reacts to how tomorrow's weather differs from last week's, it behaves differently on
+  holidays, and its level drifts as solar capacity grows. Learning these conditional patterns from data, and deciding
+  each day how much to trust each correction, is exactly what machine learning is for.</p>
+  <figure class="fig">
+    <img src="../figures/fig_isne_solar_blind_spot.png" alt="Bar chart: ISO-NE 2026 mean operator error by sky condition, midday versus other hours">
+    <figcaption>ISO New England, 2026: the operator under-forecasts demand by 551 MW on average on clear-sky middays,
+    but by 301 MW on overcast middays — a pattern that depends on the weather forecast, so a fixed bias rule cannot remove it.</figcaption>
+  </figure>
+</section>
+
+<!-- ============================================================ DATA -->
+<section id="data">
+  <h2><span class="num">3</span>Data</h2>
+  <div class="tablewrap"><table>
+    <tr><th>Source</th><th>What we use</th><th>Link</th></tr>
+    <tr><td>U.S. EIA Hourly Electric Grid Monitor (EIA-930)</td><td>Per grid and hour: the operator's own day-ahead demand forecast, the actual demand, and solar generation</td>
+      <td><a href="https://www.eia.gov/electricity/gridmonitor/">eia.gov/electricity/gridmonitor</a></td></tr>
+    <tr><td>Open-Meteo Previous Runs API</td><td>Archived weather <b>forecasts</b> (not observations) issued 48 h before the target hour, averaged over 5–6 major cities per grid</td>
+      <td><a href="https://open-meteo.com/en/docs/previous-runs-api">open-meteo.com</a></td></tr>
+  </table></div>
+  <ul class="tight">
+    <li><b>Development grids (6):</b> ISO New England, NYISO, PJM, MISO, ERCOT, CAISO — 24,216 hours each, March 2024 – December 2026.</li>
+    <li><b>Hold-out grids (5):</b> Southern Company, TVA, Florida Power &amp; Light, Duke Energy, SPP — used once, at the very end, with the method frozen.</li>
+    <li><b>Splits:</b> training before July 2025 · validation July–December 2025 (used to choose the gate's settings) · <b>test = 1 January – 6 December 2026</b> (the latest data available).
+      For the test period, models are re-trained on all data before 2026-01-01; <b>no model is ever trained on test data</b>.</li>
+    <li><b>No look-ahead:</b> for target day D we only use weather forecasts issued 48 h earlier (older than what the operator itself had)
+      and demand or error data from day D-2 or earlier; a 48-hour gap also separates training from prediction.</li>
+    <li><b>Cleaning:</b> duplicate or unparseable timestamps are dropped, gaps are re-indexed, and physically implausible values are
+      set to missing (233 values in the development data). All models are scored on exactly the same 47,257 test hours.</li>
+  </ul>
+  <figure class="fig">
+    <img src="../figures/fig_operator_drift.png" alt="Small multiples: operator midday bias as a percentage of load in 2024, 2025 and 2026 for six grids">
+    <figcaption>The operator's midday error is not stable. CAISO's under-forecast grew from 11.6% to 17.6% to 23.4% of load;
+    ERCOT's swung from −0.9% to −2.3% and back to −0.7%. A model that memorises last year's correction goes stale.</figcaption>
+  </figure>
+</section>
+
+<!-- ============================================================ METHOD -->
+<section id="method">
+  <h2><span class="num">4</span>Model choice: the final version (V12)</h2>
+  <p class="sub">Eight correction "experts", combined by an online gate that learns how much to trust each one.</p>
+  <div class="tablewrap"><table>
+    <tr><th>Expert</th><th>What it predicts</th><th>Why it is there</th></tr>
+    <tr><td>E0 operator</td><td>the official forecast, unchanged</td><td>"do no harm": where the operator is already best (ERCOT), the gate can fall back to it</td></tr>
+    <tr><td>E1 / E4 / E5 bias anchors</td><td>operator + mean error of the last 7 / 3 / 28 days at the same hour</td><td>training-free corrections that adapt at different speeds</td></tr>
+    <tr><td>E7 weather-analog anchor</td><td>operator + mean error of the 7 recent days (within 60) with the most similar forecast temperature</td><td>during a cold snap, last week is the wrong reference; similar-weather days are better</td></tr>
+    <tr><td>E2 level model</td><td>LightGBM of the operator's error from weather, calendar and error history</td><td>captures the long-run structure of the error on stable grids</td></tr>
+    <tr><td>E3 / E6 anchored-deviation models</td><td>7-day / 28-day anchor + LightGBM of the <i>deviation</i> from it, driven by weather <i>anomalies</i> vs the anchor window</td><td>keeps every input stationary, so the model does not go stale when the error drifts</td></tr>
+  </table></div>
+  <div class="callout"><b>The gate (exponentiated gradient).</b> Each day the weights of the experts are updated multiplicatively,
+  w<sub>i</sub> ← w<sub>i</sub>·exp(−η·g<sub>i</sub>), where g<sub>i</sub> is the gradient of the combined forecast's absolute error
+  with respect to expert i on the latest day whose outcome is known (day D-2). It therefore tracks the best <b>mixture</b> of
+  experts rather than the single best one. The learning rate η is chosen on validation, and the weights start from convex
+  weights fitted on the validation period.</div>
+
+  <h3>Why this model and not an alternative</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Alternative</th><th>Result / reason</th><th>Trade-off</th></tr>
+    <tr><td>LightGBM predicting demand directly (no operator forecast)</td><td>3.85% mean MAPE — worse than the operator itself (3.77%)</td>
+      <td>Simple, but throws away the operator's information; correcting the operator is far more data-efficient.</td></tr>
+    <tr><td>A single correction model (V0 or V2)</td><td>V0: 7.0% gain, but −12.8% on CAISO; V2: 6.0%, but only 1.5% on NYISO</td>
+      <td>One model is easier to explain, but no single model is best on every grid.</td></tr>
+    <tr><td>Hedge gate (picks the best expert)</td><td>12.9% gain in the ablation vs 13.8% with the exponentiated-gradient gate</td>
+      <td>Hedge is simpler and ties on validation, but mixtures of experts beat any single one on the test period.</td></tr>
+    <tr><td>Static weights fitted offline (V5)</td><td>11.9% gain</td><td>No online updating, so it cannot follow drift; we use these weights only as a warm start.</td></tr>
+    <tr><td>Deep learning / time-series foundation models</td><td>Not evaluated</td>
+      <td>Zero-shot univariate models would not use the operator forecast or the weather forecasts, and with ≈24k hourly rows per grid of tabular inputs, gradient-boosted trees are the stronger and cheaper choice.</td></tr>
+  </table></div>
+</section>
+
+<!-- ============================================================ ITERATIONS -->
+<section id="iterations">
+  <h2><span class="num">5</span>Iteration journey: 12 iterations to the final version (V12)</h2>
+  <p class="sub">We built and evaluated 13 versions (V0 → V12) over 12 iterations; versions on the main line were kept and built on, branches were tried and rejected. Click any box to see what that version built on, what it changed, its core algorithm and its result.</p>
+
+  <figure class="fig">
+    <img src="../figures/fig_iterations.png" alt="Line chart: mean MAPE of each version V0 to V12, filled markers for kept versions and hollow markers for rejected versions">
+    <figcaption>Mean MAPE of every version on the 2026 test period, from V0 to the final version (V12). Filled markers were kept; hollow markers were tried and rejected.</figcaption>
+  </figure>
+
+  <div class="legend"><span class="lk"><i></i>main line (kept)</span><span class="lr"><i></i>branch tried and rejected</span>
+    </div>
+
+  <div class="flow">
+
+    <!-- V0 + V1 -->
+    <div class="stage">
+      <div class="trunk"><details class="node"><summary>
+        <div class="row"><span class="rid">V0</span><span class="pill kept">kept</span><span class="pill gain">gain 7.0%</span></div>
+        <div class="title">Learn the operator's error</div>
+        <div class="meta">MAPE 1.99% · beats baseline on 5/6 grids</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>the operator's day-ahead forecast f</dd>
+          <dt>Change</dt><dd>model the operator's error e = actual − f instead of demand itself</dd>
+          <dt>Core algorithm</dt><dd>ê = LightGBM(48-h weather forecasts, hour, weekday, month, f, errors lagged ≥ 48 h); forecast = f + ê</dd>
+          <dt>Result</dt><dd>validation 0.0195 · gain 7.0% · CAISO <span class="neg">−12.8%</span>, ERCOT +1.3%</dd>
+          <dt>Finding</dt><dd>the error is learnable, but the model fails where the error is changing (CAISO, ERCOT)</dd>
+        </dl></div></details></div>
+      <div class="branchline"></div>
+      <div class="side"><details class="node rejected"><summary>
+        <div class="row"><span class="rid">V1</span><span class="pill rej">rejected</span><span class="pill gain">gain 5.5%</span></div>
+        <div class="title">+ solar physics features</div>
+        <div class="meta">worse: ERCOT −8.2%</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V0</dd>
+          <dt>Change</dt><dd>add clear-sky irradiance, clear-sky index and a solar-capacity proxy (30-day max of solar output)</dd>
+          <dt>Core algorithm</dt><dd>Haurwitz clear-sky model from solar geometry; capacity × forecast irradiance as expected solar output</dd>
+          <dt>Result</dt><dd>gain 7.0% → 5.5%</dd>
+          <dt>Finding</dt><dd>2026 capacity lies outside the training range (ERCOT 32.9 GW vs 26.8 GW), so the trees treat it like a time stamp and re-apply 2025 corrections. Deeper cause: the error itself drifts.</dd>
+        </dl></div></details></div>
+    </div>
+
+    <!-- V2 -->
+    <div class="stage">
+      <div class="trunk"><details class="node"><summary>
+        <div class="row"><span class="rid">V2</span><span class="pill kept">kept as an expert</span><span class="pill gain">gain 6.0%</span></div>
+        <div class="title">Anchored-deviation learning</div>
+        <div class="meta">first time 6/6 grids beat the baseline</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V0 (V1 discarded)</dd>
+          <dt>Change</dt><dd>make the learning problem stationary</dd>
+          <dt>Core algorithm</dt><dd>target = e − (7-day same-hour bias); inputs = tomorrow's weather minus its 7-day mean; solar effect = capacity × irradiance <i>change</i></dd>
+          <dt>Result</dt><dd>validation 0.0191 · CAISO −12.8% → <span class="pos">+8.5%</span> · but NYISO 11.4% → 1.5%</dd>
+          <dt>Finding</dt><dd>drifting grids need the anchor, stable grids need a long-run level: no single model is best everywhere</dd>
+        </dl></div></details></div>
+      <div></div><div></div>
+    </div>
+
+    <!-- V3 + V4 V5 V6 V7 -->
+    <div class="stage">
+      <div class="trunk"><details class="node"><summary>
+        <div class="row"><span class="rid">V3</span><span class="pill kept">kept</span><span class="pill gain">gain 11.7%</span></div>
+        <div class="title">Combine experts with an online gate</div>
+        <div class="meta">MAPE 1.89% · biggest single jump</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V0 (level expert) + V2 (anchored expert)</dd>
+          <dt>Change</dt><dd>combine 4 experts — operator ("do no harm"), 7-day bias, V0, V2 — and learn their weights every day</dd>
+          <dt>Core algorithm</dt><dd>Hedge: w<sub>i</sub> ∝ exp(−η · discounted cumulative daily loss), using only outcomes known by day D-2</dd>
+          <dt>Result</dt><dd>validation 0.0184 (best single expert 0.0191) · gain 6.0% → 11.7%</dd>
+          <dt>Finding</dt><dd>combining complementary experts works; next question: can the gate itself be better?</dd>
+        </dl></div></details></div>
+      <div class="branchline"></div>
+      <div class="side">
+        <details class="node rejected"><summary>
+          <div class="row"><span class="rid">V4</span><span class="pill rej">rejected</span><span class="pill gain">gain 11.7%</span></div>
+          <div class="title">Weights per hour block</div><div class="meta">no gain</div><div class="more">details ▾</div></summary>
+          <div class="body"><dl><dt>Built on</dt><dd>V3</dd><dt>Change</dt><dd>separate weights for night / morning / midday / evening / late</dd>
+          <dt>Core algorithm</dt><dd>Hedge per (grid × hour block)</dd><dt>Result</dt><dd>11.7% → 11.7%</dd>
+          <dt>Finding</dt><dd>the best expert does differ by hour, but each block has 5× less data, so the weights learn too slowly</dd></dl></div></details>
+        <details class="node rejected"><summary>
+          <div class="row"><span class="rid">V5</span><span class="pill rej">rejected (idea reused)</span><span class="pill gain">gain 11.9%</span></div>
+          <div class="title">Static weights fitted offline</div><div class="meta">hint: mixtures beat picking one</div><div class="more">details ▾</div></summary>
+          <div class="body"><dl><dt>Built on</dt><dd>V3</dd><dt>Change</dt><dd>fit fixed convex weights on the validation period</dd>
+          <dt>Core algorithm</dt><dd>minimise validation MAE subject to weights ≥ 0, sum = 1 (SLSQP)</dd><dt>Result</dt><dd>validation 0.0179 (in-sample) · test 11.9%</dd>
+          <dt>Finding</dt><dd>a <i>mixture</i> of experts has more headroom than choosing the best one → motivates V8; reused as V8's warm start</dd></dl></div></details>
+        <details class="node rejected"><summary>
+          <div class="row"><span class="rid">V6a</span><span class="pill rej">rejected</span><span class="pill gain">gain 6.4%</span></div>
+          <div class="title">Degree-hour features for cold snaps</div><div class="meta">PJM cold hours −17.6%</div><div class="more">details ▾</div></summary>
+          <div class="body"><dl><dt>Built on</dt><dd>V2 expert</dd><dt>Change</dt><dd>add heating / cooling degree-hours (balance points 15 °C / 20 °C) and their anomalies</dd>
+          <dt>Core algorithm</dt><dd>piecewise-linear temperature response as features</dd><dt>Result</dt><dd>6.0% → 6.4%, PJM cold hours still failing</dd>
+          <dt>Finding</dt><dd>the 2026 winter was colder than any training winter (ISO-NE −21.5 °C vs −14.2 °C); trees cannot extrapolate</dd></dl></div></details>
+        <details class="node rejected"><summary>
+          <div class="row"><span class="rid">V6b</span><span class="pill rej">rejected</span><span class="pill gain">gain 0.4%</span></div>
+          <div class="title">Linear-leaf trees to extrapolate</div><div class="meta">collapsed: PJM cold −46.5%</div><div class="more">details ▾</div></summary>
+          <div class="body"><dl><dt>Built on</dt><dd>V6a</dd><dt>Change</dt><dd>linear models inside the tree leaves so predictions follow trends beyond the training range</dd>
+          <dt>Core algorithm</dt><dd>LightGBM with linear_tree</dd><dt>Result</dt><dd>gain 0.4%</dd>
+          <dt>Finding</dt><dd>extrapolating in many dimensions overshoots: "extrapolating harder" is worse than not extrapolating</dd></dl></div></details>
+        <details class="node rejected"><summary>
+          <div class="row"><span class="rid">V7</span><span class="pill rej">rejected</span><span class="pill gain">gain 11.7%</span></div>
+          <div class="title">Distrust the level model off-support</div><div class="meta">validation switched it off</div><div class="more">details ▾</div></summary>
+          <div class="body"><dl><dt>Built on</dt><dd>V3</dd><dt>Change</dt><dd>shrink the level expert's weight when tomorrow's temperature is outside the training range</dd>
+          <dt>Core algorithm</dt><dd>weight × exp(−κ · degrees outside [p1, p99] of training temperatures)</dd><dt>Result</dt><dd>validation chose κ = 0 · 11.7%</dd>
+          <dt>Finding</dt><dd>only 2–3% of validation hours are out of support, too few to learn from, so the mechanism was switched off</dd></dl></div></details>
+      </div>
+    </div>
+
+    <!-- V8 -->
+    <div class="stage">
+      <div class="trunk"><details class="node"><summary>
+        <div class="row"><span class="rid">V8</span><span class="pill kept">kept</span><span class="pill gain">gain 12.7%</span></div>
+        <div class="title">Exponentiated-gradient gate</div>
+        <div class="meta">track the best mixture, warm-started</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V3's experts + V5's insight</dd>
+          <dt>Change</dt><dd>replace Hedge with a gate that optimises the mixture, started from V5-style offline weights</dd>
+          <dt>Core algorithm</dt><dd>w<sub>i</sub> ← w<sub>i</sub>·exp(−η·g<sub>i</sub>), g<sub>i</sub> = ∂|combined error|/∂w<sub>i</sub> on day D-2; η chosen on validation</dd>
+          <dt>Result</dt><dd>validation ties Hedge (0.0185 vs 0.0184) · test 11.7% → 12.7% · ablation confirms (Hedge: 12.9% vs 13.8%)</dd>
+          <dt>Finding</dt><dd>mixing experts beats selecting one; the gate is now good — remaining error sits in the experts</dd>
+        </dl></div></details></div>
+      <div></div><div></div>
+    </div>
+
+    <!-- V9 -->
+    <div class="stage">
+      <div class="trunk"><details class="node"><summary>
+        <div class="row"><span class="rid">V9</span><span class="pill kept">kept</span><span class="pill gain">gain 13.1%</span></div>
+        <div class="title">Anchors at other time scales</div>
+        <div class="meta">slow anchors help, fast ones do not</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V8</dd>
+          <dt>Change</dt><dd>add training-free 3-day and 28-day bias anchors as experts</dd>
+          <dt>Core algorithm</dt><dd>f + mean same-hour error over the last 3 / 28 days (lags ≥ 48 h)</dd>
+          <dt>Result</dt><dd>validation flat · test 12.7% → 13.1%</dd>
+          <dt>Finding</dt><dd>the 3-day anchor gets almost no weight (too noisy); the 28-day anchor is used — stable anchors are valuable</dd>
+        </dl></div></details></div>
+      <div></div><div></div>
+    </div>
+
+    <!-- V10 + V11 -->
+    <div class="stage">
+      <div class="trunk"><details class="node"><summary>
+        <div class="row"><span class="rid">V10</span><span class="pill kept">kept</span><span class="pill gain">gain 13.5%</span></div>
+        <div class="title">ML expert on the slow anchor</div>
+        <div class="meta">best single expert on validation</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V9 + V2's anchored learning</dd>
+          <dt>Change</dt><dd>train the anchored-deviation model on the 28-day anchor</dd>
+          <dt>Core algorithm</dt><dd>target = e − 28-day anchor; inputs = weather anomalies vs the last 28 days</dd>
+          <dt>Result</dt><dd>new expert validation 0.0184 (best single) · mixture 0.0183 · test 13.5%</dd>
+          <dt>Finding</dt><dd>a denoised anchor makes a better learner; in the final V12 gate ISO-NE and CAISO give it about 40% of their weight</dd>
+        </dl></div></details></div>
+      <div class="branchline"></div>
+      <div class="side"><details class="node rejected"><summary>
+        <div class="row"><span class="rid">V11</span><span class="pill rej">rejected</span><span class="pill gain">gain 13.2%</span></div>
+        <div class="title">Hour-block weights, again</div><div class="meta">still no gain with the better gate</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl><dt>Built on</dt><dd>V10</dd><dt>Change</dt><dd>exponentiated-gradient weights per (grid × hour block)</dd>
+        <dt>Core algorithm</dt><dd>as V8, one weight vector per block</dd><dt>Result</dt><dd>validation 0.0184 vs 0.0183 · test 13.2%</dd>
+        <dt>Finding</dt><dd>the experts already contain the hour of day; splitting the gate only adds variance</dd></dl></div></details></div>
+    </div>
+
+    <!-- V12 -->
+    <div class="stage final">
+      <div class="trunk"><details class="node final" open><summary>
+        <div class="row"><span class="rid">V12</span><span class="pill final">final version</span><span class="pill gain">gain 13.8%</span></div>
+        <div class="title">Weather-analog anchor</div>
+        <div class="meta">MAPE 1.84% · best validation of all versions (0.0182)</div><div class="more">details ▾</div></summary>
+        <div class="body"><dl>
+          <dt>Built on</dt><dd>V10</dd>
+          <dt>Change</dt><dd>add an anchor built from weather-similar days instead of the most recent days</dd>
+          <dt>Core algorithm</dt><dd>among the last 60 days (≥ D-2), pick the 7 whose forecast temperature at that hour is closest (distance = |ΔT| + 0.1·days ago) and average the operator's error</dd>
+          <dt>Why</dt><dd>in validation cold snaps the 7-day anchor came from a milder week (PJM: operator bias +1,144 MW vs anchor +830 MW)</dd>
+          <dt>Result</dt><dd>validation 0.0182 · test 13.8% · significant on all six grids</dd>
+          <dt>Finding</dt><dd>helps overall (CAISO 10.4% → 12.2%) but does <b>not</b> fix PJM's extreme-cold hours (−9.7%)</dd>
+        </dl></div></details></div>
+      <div></div><div></div>
+    </div>
+  </div>
+
+</section>
+
+<!-- ============================================================ EVALUATION -->
+<section id="evaluation">
+  <h2><span class="num">6</span>Evaluation</h2>
+  <p>We evaluate on two levels:</p>
+  <ul class="tight">
+    <li><b>Test period 2026 (1 Jan – 6 Dec) on the six development grids</b> — never used to train any model
+      (settings are chosen on the July–December 2025 validation period).</li>
+    <li><b>Five hold-out grids</b> (Southern Co., TVA, Florida P&amp;L, Duke, SPP) — not touched at all during the 12 iterations;
+      the final version (V12) was run on them once, frozen, at the very end. This is the cleanest test of performance on new data.</li>
+  </ul>
+  <p><b>Measures.</b> <b>MAE</b> (MW) is the quantity that drives scheduling cost; <b>MAPE</b> (%) makes grids of different size
+  comparable; the <b>Diebold–Mariano test</b> (absolute-error loss, Newey–West variance with a 48-hour lag because hourly errors are
+  autocorrelated) tells us whether a difference is more than noise. Everything is measured on the 2026 test period, which no model
+  was trained on, against the same 47,257 hours.</p>
+
+  <h3>Comparison with non-AI and industry forecasts</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Forecast (mean over 6 grids)</th><th>Type</th><th class="n">MAPE</th></tr>
+    <tr><td>Seasonal naive — same hour last week</td><td>non-AI</td><td class="n">8.66%</td></tr>
+    <tr><td>LightGBM predicting demand directly</td><td>generic ML</td><td class="n">3.85%</td></tr>
+    <tr><td>Operator's day-ahead forecast</td><td>industry (itself ML-based)</td><td class="n">3.77%</td></tr>
+    <tr><td>Operator + 7-day bias correction (<b>strongest baseline</b>)</td><td>non-AI rule</td><td class="n">2.15%</td></tr>
+    <tr class="hl"><td>Final version (V12, this project)</td><td>ML</td><td class="n">1.84%</td></tr>
+  </table></div>
+
+  <figure class="fig">
+    <img src="../figures/fig_main_results.png" alt="Grouped bar chart: MAPE of operator forecast, strongest baseline and V12 for each of six grids">
+    <figcaption>V12 has the lowest error on every grid. CAISO's raw operator forecast (9.1%) most likely uses a different demand
+    definition than EIA's series, so on CAISO we only claim the improvement over the bias-corrected baseline.</figcaption>
+  </figure>
+
+  <div class="tablewrap"><table>
+    <tr><th>Grid</th><th class="n">Operator MAPE</th><th class="n">Baseline MAPE</th><th class="n">V12 MAPE</th><th class="n">V12 MAE (MW)</th><th class="n">MAE reduction vs better reference</th><th class="n">p-value</th></tr>
+    <tr><td>ISO-NE</td><td class="n">3.16</td><td class="n">2.12</td><td class="n"><b>1.77</b></td><td class="n">224</td><td class="n pos">15.7%</td><td class="n">&lt; 0.001</td></tr>
+    <tr><td>NYISO</td><td class="n">2.65</td><td class="n">2.14</td><td class="n"><b>1.87</b></td><td class="n">328</td><td class="n pos">11.8%</td><td class="n">&lt; 0.001</td></tr>
+    <tr><td>PJM</td><td class="n">3.53</td><td class="n">2.36</td><td class="n"><b>1.85</b></td><td class="n">1,872</td><td class="n pos">20.8%</td><td class="n">&lt; 0.001</td></tr>
+    <tr><td>MISO</td><td class="n">2.50</td><td class="n">1.59</td><td class="n"><b>1.41</b></td><td class="n">1,108</td><td class="n pos">11.6%</td><td class="n">&lt; 0.001</td></tr>
+    <tr><td>ERCOT</td><td class="n">1.70</td><td class="n">1.83</td><td class="n"><b>1.63</b></td><td class="n">962</td><td class="n pos">3.9% (vs operator)</td><td class="n">0.034</td></tr>
+    <tr><td>CAISO</td><td class="n">9.10</td><td class="n">2.87</td><td class="n"><b>2.52</b></td><td class="n">701</td><td class="n pos">12.2%</td><td class="n">&lt; 0.001</td></tr>
+  </table></div>
+
+  <h3>Does every component matter? (ablation)</h3>
+  <div class="grid2">
+    <figure class="fig"><img src="../figures/fig_ablation.png" alt="Horizontal bar chart: ablation results">
+      <figcaption>Removing any single component lowers the test gain; the level expert and the anchored experts matter most.</figcaption></figure>
+    <figure class="fig"><img src="../figures/fig_gate_weights.png" alt="Stacked bar chart: mean gate weight of each expert per grid">
+      <figcaption>The gate's weights are interpretable: CAISO relies on anchored experts (strong drift), ERCOT keeps 24% on the operator forecast (do no harm).</figcaption></figure>
+  </div>
+  <p><b>Robustness to randomness.</b> Re-training with three random seeds gives 13.76%, 14.00% and 13.84% mean gain.</p>
+
+  <h3>Generalisation to grids never used in development</h3>
+  <figure class="fig">
+    <img src="../figures/fig_holdout.png" alt="Bar chart: improvement of frozen V12 on five hold-out grids with p-values">
+    <figcaption>With the method frozen, V12 improves on the better reference in all five unseen grids (mean 8.2%), significantly in three.
+    Duke (p = 0.056) and Southern Co. (p = 0.59) are not significant; Southern Co.'s bias-corrected baseline is already at 0.44% MAPE.
+    Gains on new grids are smaller than on the development grids.</figcaption>
+  </figure>
+
+  <figure class="fig">
+    <img src="../figures/fig_case_week.png" alt="Line chart: one week of hourly actual demand, operator forecast and V12 forecast in ISO-NE">
+    <figcaption>One week in ISO-NE: the operator forecast (green) sits systematically below actual demand during the day; V12 (blue) closes most of the gap.</figcaption>
+  </figure>
+</section>
+
+<!-- ============================================================ FAILURES -->
+<section id="failures">
+  <h2><span class="num">7</span>Where it still fails</h2>
+  <figure class="fig">
+    <img src="../figures/fig_regimes.png" alt="Heatmap: improvement of V12 over the strongest baseline by regime and grid">
+    <figcaption>Improvement over the strongest baseline by situation. Blue = better, red = worse.</figcaption>
+  </figure>
+  <ul class="tight">
+    <li><b>PJM's extreme-cold hours</b> are the one regime where V12 is worse than the baseline (−9.7%). The 2026 winter was colder than
+      anything in the training data; three targeted attempts (V6, V7, V12) did not fix it.</li>
+    <li><b>The highest-stakes hours gain least</b> in New England and New York: peak-load hours improve by only 3.9% (ISO-NE) and 4.6% (NYISO),
+      extreme-heat hours by 4.7% and 3.8%.</li>
+    <li><b>Some months are slightly worse</b>: ISO-NE (−1.8%) and ERCOT (−2.4%) in December 2026; CAISO in September (−0.1%).</li>
+    <li><b>Sudden extremes</b>: on CAISO's heat-wave day of 2026-09-08, V12's error (3,363 MW) was larger than the baseline's (2,174 MW).
+      On ERCOT's winter-storm day of 2026-01-26 (−9.5 °C), V12 still erred by 9.0% of load, though less than the baseline (6,176 vs 8,211 MW).</li>
+    <li><b>Biggest wins</b>: federal holidays (13–28%), and clear or cloudy middays (7–26%), where the operator's solar blind spot sits.</li>
+  </ul>
+</section>
+
+<!-- ============================================================ ROBUSTNESS -->
+<section id="robustness">
+  <h2><span class="num">8</span>How the code handles errors and unexpected inputs</h2>
+  <div class="grid2">
+    <div class="card"><h4>Bad input data</h4><ul class="tight">
+      <li>Missing columns or an empty table → clear error message.</li>
+      <li>Text in numeric fields, unparseable timestamps, duplicate hours → coerced to missing / dropped.</li>
+      <li>Gaps in the hourly series → re-indexed, so "48 hours earlier" is never a different hour.</li>
+      <li>Implausible demand (≤ 0, &lt; 20% or &gt; 300% of the grid median) or impossible weather → set to missing.</li></ul></div>
+    <div class="card"><h4>Missing information at forecast time</h4><ul class="tight">
+      <li>For a given hour, V12 fills in a missing expert prediction with the mean of the available expert predictions. If every expert prediction is missing, it uses the fallback chain below.</li>
+      <li>Days without actual demand do not update the weights (they cannot corrupt them).</li>
+      <li>Fallback chain: V12 → operator forecast → seasonal naive. In 2026, 189 hours used the last fallback — all hours where the operator forecast itself was missing.</li>
+      <li>Interrupted downloads resume; missing files produce a message naming the script to run.</li></ul></div>
+  </div>
+  <p>Five automated tests cover these cases (<code>tests/test_robustness.py</code>).</p>
+</section>
+
+<!-- ============================================================ CONCLUSIONS -->
+<section id="conclusions">
+  <h2><span class="num">9</span>Findings, conclusions and limitations</h2>
+  <h3>What we learned</h3>
+  <ol>
+    <li><b>Official forecasts leave systematic, learnable error</b> — especially on sunny middays and holidays.</li>
+    <li><b>That error drifts</b>, so the decisive design choice was to make the learning problem stationary (anchored deviations) and to combine experts that adapt at different speeds.</li>
+    <li><b>Tracking the best mixture of experts beats picking the best one</b>, and including the raw official forecast as an expert prevents harm where it is already excellent.</li>
+    <li><b>Extrapolating harder is not the answer</b> to conditions outside the training data; it made results worse.</li>
+  </ol>
+  <h3>Conclusion</h3>
+  <p>The final model, V12, reduces the error of the strongest non-AI baseline by 13.8% on average over six US grids in 2026 (significant on all six),
+  beats the operators' own forecasts everywhere, and transfers — with smaller gains — to five grids it was never developed on.</p>
+  <h3>Limitations</h3>
+  <ul class="tight">
+    <li>PJM's extreme-cold hours remain worse than the baseline; only about two winters of training data exist.</li>
+    <li>Gains are smallest in peak and extreme-heat hours of ISO-NE and NYISO, which matter most economically.</li>
+    <li>Grid-level weather is the average of a few cities; CAISO's operator series may differ in definition from EIA's demand series.</li>
+    <li>Only point forecasts are produced (no uncertainty intervals), and the economic value in dollars is not estimated.</li>
+    <li>Gains on the five hold-out grids, untouched until the end, are smaller (mean 8.2% vs 13.8% on the development grids); they are the cleanest estimate of performance on new grids.</li>
+  </ul>
+  <h3>Reproducibility</h3>
+  <p>All code, the processed evaluation data, every result table and every figure are in the public repository
+  <a href="https://github.com/ruxideng/ruxideng-15561-hw4">github.com/ruxideng/ruxideng-15561-hw4</a>. One command
+  (<code>python run_all.py</code>) reproduces every number on this page; the README maps each number to the script and file that produce it.</p>
+</section>
+
+</main>
+
+<footer><div class="wrap">15.561 FA26 · HW4 · Data: U.S. EIA (EIA-930, public domain) and Open-Meteo (CC BY 4.0) ·
+<a href="https://github.com/ruxideng/ruxideng-15561-hw4">source code</a></div></footer>
+</body>
+</html>

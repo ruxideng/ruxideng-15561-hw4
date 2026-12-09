@@ -1,0 +1,7 @@
+# Tested with Python 3.13 on Windows 11 (CPU only)
+numpy==2.2.2
+pandas==2.2.3
+pyarrow==24.0.0
+scipy==1.17.0
+lightgbm==4.7.0
+matplotlib==3.10.9

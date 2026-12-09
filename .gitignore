@@ -1,0 +1,12 @@
+# Raw downloads (~300 MB) are re-created by src/download_data.py
+data/raw/
+# Re-creatable model caches
+results/cache/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+# Never commit credentials (the project needs none)
+.env
+*.key
