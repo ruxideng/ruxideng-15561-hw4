@@ -1,8 +1,8 @@
 """Run one method specification end to end: experts -> gate (tuned on validation) -> test predictions.
 
 Specs are plain dicts so that every iteration (version) and every ablation is one line of configuration.
-Hyper-parameters of the gates (eta, forget, kappa) are chosen on the 2025-H2 validation period with
-experts trained on data before 2025-07-01; test experts are re-trained on all data before 2026-01-01.
+Gate settings and initial weights use validation outcomes available before the first test forecast.
+Experts are trained separately for the validation and test periods, with a 48-hour information gap.
 """
 from __future__ import annotations
 
@@ -28,13 +28,21 @@ KAPPA_GRID = [0, 0.1, 0.25, 0.5, 1, 2, 5]
 def run_spec(df: pd.DataFrame, spec: dict, seed: int = 0, tag: str = "", verbose: bool = False) -> dict:
     """Return {'pred': test predictions (with fallback), 'val': validation score, 'weights', 'info'}."""
     kind, info = spec["kind"], {}
+    # The split is UTC, but forecast days are local. Use the same D-2 feedback rule
+    # at the split that the online gates use during the test period.
+    first_test_day = df.loc[df["ts"] >= TEST_START].groupby("ba")["date"].min()
+    last_feedback_day = df["ba"].map(first_test_day - pd.Timedelta(days=2))
+    validation_rows = df.index[
+        (df["ts"] >= VAL_START) & (df["ts"] < TEST_START) & (df["date"] <= last_feedback_day)
+    ]
     if kind == "single":
         name = "single:" + spec["cfg"]
         pv = expert(df, name, VAL_START, TEST_START, seed, tag)
         pt = expert(df, name, TEST_START, None, seed, tag)
-        val, W = norm_mae(df, pv), None
+        val, W = norm_mae(df, pv.loc[pv.index.intersection(validation_rows)]), None
     else:
         Pv = expert_matrix(df, spec["experts"], VAL_START, TEST_START, seed, tag)
+        Pv = Pv.loc[Pv.index.intersection(validation_rows)]
         Pt = expert_matrix(df, spec["experts"], TEST_START, None, seed, tag)
         blocks = spec.get("blocks", False)
         if kind == "hedge":
